@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Video Conferencing Dashboard</title>
+    <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+    <div class="dashboard-container">
+        <!-- Header Section -->
+        <header class="dashboard-header">
+            <h1>Video Conferencing</h1>
+            <p class="subtitle">Connect with your team instantly</p>
+        </header>
+
+        <!-- Main Content -->
+        <main class="dashboard-main">
+            <!-- Quick Actions Section -->
+            <section class="actions-section">
+                <!-- Start Meeting Card -->
+                <div class="action-card start-meeting-card">
+                    <div class="card-icon">🎥</div>
+                    <h2>Start New Meeting</h2>
+                    <p>Create a new meeting room and invite participants</p>
+                    <button id="startMeetingBtn" class="btn btn-primary">
+                        Start Meeting
+                    </button>
+                </div>
+
+                <!-- Join Meeting Card -->
+                <div class="action-card join-meeting-card">
+                    <div class="card-icon">🔗</div>
+                    <h2>Join Meeting</h2>
+                    <p>Enter a meeting ID to join an existing room</p>
+                    <div class="join-form">
+                        <input 
+                            type="text" 
+                            id="meetingIdInput" 
+                            class="input-field" 
+                            placeholder="Enter Meeting ID"
+                            maxlength="20"
+                        >
+                        <button id="joinMeetingBtn" class="btn btn-secondary">
+                            Join
+                        </button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Recorded Videos Section -->
+            <section class="recordings-section">
+                <h2 class="section-title">Recorded Videos</h2>
+                <div class="recordings-placeholder">
+                    <div class="placeholder-icon">📹</div>
+                    <p>No recorded videos yet</p>
+                    <p class="placeholder-subtext">Your meeting recordings will appear here</p>
+                </div>
+            </section>
+        </main>
+
+        <!-- Footer -->
+        <footer class="dashboard-footer">
+            <p>&copy; 2024 Video Conferencing System</p>
+        </footer>
+    </div>
+
+    <script src="js/dashboard.js"></script>
+</body>
+</html>
