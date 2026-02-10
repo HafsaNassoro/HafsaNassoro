@@ -148,6 +148,11 @@ body {
     position: relative;
 }
 
+.video-stage {
+    width: 100%;
+    height: 100%;
+}
+
 /* Video Grid - Responsive grid layout for multiple participants */
 .video-grid {
     display: grid;
@@ -275,9 +280,19 @@ body {
     color: #27ae60;
 }
 
-/* Local video specific styling */
+/* Local video specific styling (picture-in-picture) */
 .local-video {
-    border: 2px solid rgba(255, 255, 255, 0.3);
+    position: absolute;
+    right: calc(var(--spacing-unit) * 1.5);
+    bottom: calc(var(--controls-height) + var(--spacing-unit));
+    width: 260px;
+    max-width: 30vw;
+    aspect-ratio: 16 / 9;
+    border-radius: var(--border-radius);
+    box-shadow: var(--shadow-md);
+    border: 2px solid rgba(255, 255, 255, 0.2);
+    overflow: hidden;
+    z-index: 10;
 }
 
 .local-video .video-label-overlay {
@@ -350,12 +365,60 @@ body {
     transform: scale(0.95);
 }
 
+.btn-secondary {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
+}
+
+.btn-secondary:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
 .btn-icon {
     font-size: 1.1rem;
 }
 
 .btn-text {
     font-weight: 600;
+}
+
+/* Center control buttons (mute, camera, share) */
+.control-btn {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
+    min-width: 110px;
+    justify-content: center;
+}
+
+.control-btn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    transform: translateY(-1px);
+}
+
+.control-btn--toggled {
+    background-color: rgba(0, 0, 0, 0.8);
+    color: var(--text-secondary);
+}
+
+.control-btn--danger {
+    background-color: var(--danger-color);
+    color: #ffffff;
+}
+
+.control-btn--danger:hover {
+    background-color: var(--danger-hover);
+}
+
+/* Presenter label in header */
+.meeting-presenter {
+    font-size: 0.9rem;
+    color: var(--text-primary);
+    background-color: rgba(255, 255, 255, 0.06);
+    border-radius: 999px;
+    padding: 0.25rem 0.75rem;
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
 }
 
 /* ============================================

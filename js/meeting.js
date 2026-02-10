@@ -54,6 +54,8 @@ const remoteVideo = document.getElementById('remoteVideo');
 const enableMediaBtn = document.getElementById('enableMediaBtn');
 const shareScreenBtn = document.getElementById('shareScreenBtn');
 const stopShareBtn = document.getElementById('stopShareBtn');
+const toggleMicBtn = document.getElementById('toggleMicBtn');
+const toggleCameraBtn = document.getElementById('toggleCameraBtn');
 const presenterLabel = document.getElementById('presenterLabel');
 const presenterNameEl = document.getElementById('presenterName');
 
@@ -93,7 +95,11 @@ const meetingState = {
     cameraVideoTrack: null,
 
     // Presenter UI state (from room notifications)
-    activePresenter: null // { socketId, participantName } | null
+    activePresenter: null, // { socketId, participantName } | null
+
+    // Local media control state
+    isMicMuted: false,
+    isCameraOff: false
 };
 
 // ============================================
@@ -775,6 +781,30 @@ function toggleLocalAudio(enabled) {
             track.enabled = enabled;
         });
         console.log('Local audio', enabled ? 'enabled' : 'disabled');
+    }
+}
+
+/**
+ * Updates the mic/camera control button labels and styles
+ * so the UI always reflects the current local media state.
+ */
+function updateMediaControlButtons() {
+    if (toggleMicBtn) {
+        const isMuted = meetingState.isMicMuted;
+        toggleMicBtn.classList.toggle('control-btn--toggled', isMuted);
+        const textEl = toggleMicBtn.querySelector('.btn-text');
+        const iconEl = toggleMicBtn.querySelector('.btn-icon');
+        if (textEl) textEl.textContent = isMuted ? 'Unmute' : 'Mute';
+        if (iconEl) iconEl.textContent = isMuted ? '🔇' : '🎙️';
+    }
+
+    if (toggleCameraBtn) {
+        const isOff = meetingState.isCameraOff;
+        toggleCameraBtn.classList.toggle('control-btn--toggled', isOff);
+        const textEl = toggleCameraBtn.querySelector('.btn-text');
+        const iconEl = toggleCameraBtn.querySelector('.btn-icon');
+        if (textEl) textEl.textContent = isOff ? 'Start Video' : 'Stop Video';
+        if (iconEl) iconEl.textContent = isOff ? '📷' : '🎥';
     }
 }
 
@@ -1755,6 +1785,25 @@ if (shareScreenBtn) {
 if (stopShareBtn) {
     stopShareBtn.addEventListener('click', () => {
         stopScreenShare();
+    });
+}
+
+// Mic / Camera control buttons
+if (toggleMicBtn) {
+    toggleMicBtn.addEventListener('click', () => {
+        meetingState.isMicMuted = !meetingState.isMicMuted;
+        // When muted we disable the audio track
+        toggleLocalAudio(!meetingState.isMicMuted);
+        updateMediaControlButtons();
+    });
+}
+
+if (toggleCameraBtn) {
+    toggleCameraBtn.addEventListener('click', () => {
+        meetingState.isCameraOff = !meetingState.isCameraOff;
+        // When camera is "off" we disable the video track
+        toggleLocalVideo(!meetingState.isCameraOff);
+        updateMediaControlButtons();
     });
 }
 
