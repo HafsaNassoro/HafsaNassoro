@@ -51,6 +51,11 @@ const leaveMeetingBtn = document.getElementById('leaveMeetingBtn');
 const videoGrid = document.getElementById('videoGrid');
 const localVideo = document.getElementById('localVideo');
 const remoteVideo = document.getElementById('remoteVideo');
+const enableMediaBtn = document.getElementById('enableMediaBtn');
+const shareScreenBtn = document.getElementById('shareScreenBtn');
+const stopShareBtn = document.getElementById('stopShareBtn');
+const presenterLabel = document.getElementById('presenterLabel');
+const presenterNameEl = document.getElementById('presenterName');
 
 // ============================================
 // State Management
@@ -70,8 +75,64 @@ const meetingState = {
     // WebRTC and Signaling
     socket: null, // Socket.IO connection
     peerConnections: new Map(), // Map<socketId, RTCPeerConnection>
-    isConnected: false // Whether connected to signaling server
+    isConnected: false, // Whether connected to signaling server
+
+    // ICE / RTC config (fetched from server to support TURN via env vars)
+    rtcConfiguration: null,
+
+    // ICE candidate buffering (per peer) for candidates received before setRemoteDescription()
+    pendingIceCandidates: new Map(), // Map<socketId, RTCIceCandidateInit[]>
+
+    // Media permission UX
+    mediaStartAttempted: false,
+    waitingForUserGestureForMedia: false,
+
+    // Screen sharing
+    isScreenSharing: false,
+    screenStream: null,
+    cameraVideoTrack: null,
+
+    // Presenter UI state (from room notifications)
+    activePresenter: null // { socketId, participantName } | null
 };
+
+// ============================================
+// Debug helpers (high-signal logs)
+// ============================================
+
+function rtcLog(prefix, ...args) {
+    console.log(`[RTC] ${prefix}`, ...args);
+}
+
+function sigLog(prefix, ...args) {
+    console.log(`[SIG] ${prefix}`, ...args);
+}
+
+function summarizeCandidate(c) {
+    if (!c) return null;
+    // Keep this compact; full candidate strings are noisy
+    return {
+        type: c.type,
+        sdpMid: c.sdpMid,
+        sdpMLineIndex: c.sdpMLineIndex,
+        candidate: (c.candidate || '').slice(0, 120)
+    };
+}
+
+function setPresenter(presenter) {
+    meetingState.activePresenter = presenter;
+
+    if (!presenterLabel || !presenterNameEl) return;
+
+    if (!presenter) {
+        presenterLabel.style.display = 'none';
+        presenterNameEl.textContent = '—';
+        return;
+    }
+
+    presenterLabel.style.display = 'block';
+    presenterNameEl.textContent = presenter.participantName || 'Participant';
+}
 
 // ============================================
 // Utility Functions
@@ -558,6 +619,8 @@ async function startLocalMedia() {
         return meetingState.localStream;
     }
 
+    meetingState.mediaStartAttempted = true;
+
     try {
         showFeedback('Requesting camera and microphone access...', 'info');
         
@@ -582,6 +645,10 @@ async function startLocalMedia() {
         // Store the stream in state
         meetingState.localStream = stream;
         meetingState.mediaPermissionsGranted = true;
+
+        // Keep a reference to the camera video track so we can restore it after screen sharing.
+        // (If user changes camera later, this will be refreshed on next startLocalMedia call.)
+        meetingState.cameraVideoTrack = stream.getVideoTracks()[0] || null;
         
         // Attach the stream to the local video element
         attachVideoStream(stream, null);
@@ -602,6 +669,16 @@ async function startLocalMedia() {
     } catch (error) {
         // Error handling is done in handleMediaError
         meetingState.mediaPermissionsGranted = false;
+
+        // Some browsers (notably iOS Safari) require a user gesture for getUserMedia.
+        // If we fail due to NotAllowedError, show a button that triggers getUserMedia in a click handler.
+        if ((error && (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError')) && enableMediaBtn) {
+            meetingState.waitingForUserGestureForMedia = true;
+            enableMediaBtn.style.display = 'inline-flex';
+            enableMediaBtn.disabled = false;
+            enableMediaBtn.textContent = 'Enable camera & mic';
+            showFeedback('Click "Enable camera & mic" to grant permissions', 'info');
+        }
         throw error;
     }
 }
@@ -735,12 +812,35 @@ const SIGNALING_SERVER_URL = getSignalingServerUrl();
  * WebRTC Configuration
  * STUN servers help establish peer-to-peer connections through NATs/firewalls
  */
-const rtcConfiguration = {
+// Default (safe) ICE config in case server config fetch fails.
+// NOTE: STUN-only often works on same LAN but fails across NATs. TURN is frequently required.
+const DEFAULT_RTC_CONFIGURATION = {
     iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' }, // Google's public STUN server
-        { urls: 'stun:stun1.l.google.com:19302' }  // Backup STUN server
-    ]
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' }
+    ],
+    iceCandidatePoolSize: 4
 };
+
+async function loadRtcConfiguration() {
+    if (meetingState.rtcConfiguration) return meetingState.rtcConfiguration;
+
+    try {
+        const res = await fetch('/rtc-config', { cache: 'no-store' });
+        if (!res.ok) throw new Error(`rtc-config http ${res.status}`);
+        const cfg = await res.json();
+        if (!cfg || !Array.isArray(cfg.iceServers) || cfg.iceServers.length === 0) {
+            throw new Error('rtc-config missing iceServers');
+        }
+        meetingState.rtcConfiguration = cfg;
+        rtcLog('Loaded RTC config from server', cfg);
+        return cfg;
+    } catch (e) {
+        meetingState.rtcConfiguration = DEFAULT_RTC_CONFIGURATION;
+        rtcLog('Failed to load /rtc-config; using DEFAULT_RTC_CONFIGURATION', String(e));
+        return meetingState.rtcConfiguration;
+    }
+}
 
 /**
  * Initializes Socket.IO connection to signaling server
@@ -763,7 +863,7 @@ function initializeSignaling() {
 
     // Connection successful
     meetingState.socket.on('connect', () => {
-        console.log('Connected to signaling server:', meetingState.socket.id);
+        sigLog('Connected', { id: meetingState.socket.id, url: SIGNALING_SERVER_URL });
         meetingState.isConnected = true;
         showFeedback('Connected to meeting server', 'success');
 
@@ -775,20 +875,20 @@ function initializeSignaling() {
 
     // Connection lost
     meetingState.socket.on('disconnect', () => {
-        console.warn('Disconnected from signaling server');
+        sigLog('Disconnected');
         meetingState.isConnected = false;
         showFeedback('Connection lost. Reconnecting...', 'error');
     });
 
     // Connection error
     meetingState.socket.on('connect_error', (error) => {
-        console.error('Signaling server connection error:', error);
+        sigLog('connect_error', error?.message || error);
         showFeedback('Cannot connect to server. Make sure the server is running.', 'error');
     });
 
     // Server error messages
     meetingState.socket.on('error', (data) => {
-        console.error('Server error:', data.message);
+        sigLog('server_error', data);
         showFeedback(`Server error: ${data.message}`, 'error');
     });
 
@@ -802,8 +902,15 @@ function initializeSignaling() {
      * Contains list of other participants already in the room
      */
     meetingState.socket.on('joined-meeting', (data) => {
-        console.log('Joined meeting:', data);
+        sigLog('joined-meeting', data);
         console.log(`Found ${data.otherParticipants.length} existing participant(s) in the room`);
+
+        // If someone is already presenting, show the presenter label immediately.
+        if (data.activeScreenSharer) {
+            setPresenter(data.activeScreenSharer);
+        } else {
+            setPresenter(null);
+        }
 
         // Create peer connections for ALL existing participants
         // Since we're the new joiner, WE will initiate offers to all existing participants
@@ -842,7 +949,7 @@ function initializeSignaling() {
      * 4. Existing participants receive offers from new user → respond with answers
      */
     meetingState.socket.on('user-joined', (data) => {
-        console.log('User joined:', data.participantName, data.socketId);
+        sigLog('user-joined', data);
         console.log(`Total participants now: ${data.participantCount}`);
         showFeedback(`${data.participantName} joined the meeting`, 'info');
 
@@ -861,7 +968,7 @@ function initializeSignaling() {
      * We need to clean up the peer connection and update UI
      */
     meetingState.socket.on('user-left', (data) => {
-        console.log('User left:', data.participantName, data.socketId);
+        sigLog('user-left', data);
         console.log(`Remaining participants: ${data.participantCount}`);
         showFeedback(`${data.participantName} left the meeting`, 'info');
 
@@ -870,6 +977,21 @@ function initializeSignaling() {
         
         // Update participant count
         updateParticipantCount();
+    });
+
+    // Screen share presence notifications
+    meetingState.socket.on('screen-share-started', (data) => {
+        sigLog('screen-share-started', data);
+        setPresenter({ socketId: data.socketId, participantName: data.participantName });
+        showFeedback(`${data.participantName} is presenting`, 'info');
+    });
+
+    meetingState.socket.on('screen-share-stopped', (data) => {
+        sigLog('screen-share-stopped', data);
+        // Clear presenter label only if the presenter stopped (or if we don't know who it was).
+        if (!meetingState.activePresenter || meetingState.activePresenter.socketId === data.socketId) {
+            setPresenter(null);
+        }
     });
 
     /**
@@ -883,7 +1005,7 @@ function initializeSignaling() {
      */
     meetingState.socket.on('offer', async (data) => {
         const { offer, senderSocketId } = data;
-        console.log('Received offer from:', senderSocketId);
+        sigLog('offer:in', { senderSocketId, type: offer?.type });
 
         try {
             // Get or create peer connection
@@ -897,6 +1019,7 @@ function initializeSignaling() {
 
             // Set the remote description (the offer)
             await peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
+            await drainBufferedIceCandidates(senderSocketId, peerConnection);
 
             // Create and send answer
             const answer = await peerConnection.createAnswer();
@@ -908,7 +1031,7 @@ function initializeSignaling() {
                 answer: answer
             });
 
-            console.log('Answer sent to:', senderSocketId);
+            sigLog('answer:out', { targetSocketId: senderSocketId, type: answer?.type });
         } catch (error) {
             console.error('Error handling offer:', error);
             showFeedback('Error establishing connection', 'error');
@@ -922,7 +1045,7 @@ function initializeSignaling() {
      */
     meetingState.socket.on('answer', async (data) => {
         const { answer, senderSocketId } = data;
-        console.log('Received answer from:', senderSocketId);
+        sigLog('answer:in', { senderSocketId, type: answer?.type });
 
         try {
             const peerConnection = meetingState.peerConnections.get(senderSocketId);
@@ -933,6 +1056,7 @@ function initializeSignaling() {
 
             // Set the remote description (the answer)
             await peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
+            await drainBufferedIceCandidates(senderSocketId, peerConnection);
             console.log('Remote description set for:', senderSocketId);
         } catch (error) {
             console.error('Error handling answer:', error);
@@ -947,7 +1071,7 @@ function initializeSignaling() {
      */
     meetingState.socket.on('ice-candidate', async (data) => {
         const { candidate, senderSocketId } = data;
-        console.log('Received ICE candidate from:', senderSocketId);
+        sigLog('ice-candidate:in', { senderSocketId, c: summarizeCandidate(candidate) });
 
         try {
             const peerConnection = meetingState.peerConnections.get(senderSocketId);
@@ -956,15 +1080,43 @@ function initializeSignaling() {
                 return;
             }
 
-            // Add the ICE candidate to the peer connection
-            if (candidate) {
-                await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
-                console.log('ICE candidate added for:', senderSocketId);
+            // Buffer ICE candidates until remote description is set.
+            if (!candidate) return;
+
+            if (!peerConnection.remoteDescription) {
+                bufferIceCandidate(senderSocketId, candidate);
+                return;
             }
+
+            await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+            rtcLog('ICE candidate added', { from: senderSocketId, c: summarizeCandidate(candidate) });
         } catch (error) {
             console.error('Error handling ICE candidate:', error);
         }
     });
+}
+
+function bufferIceCandidate(socketId, candidate) {
+    const list = meetingState.pendingIceCandidates.get(socketId) || [];
+    list.push(candidate);
+    meetingState.pendingIceCandidates.set(socketId, list);
+    rtcLog('Buffered ICE candidate (remoteDescription not set yet)', { from: socketId, buffered: list.length });
+}
+
+async function drainBufferedIceCandidates(socketId, peerConnection) {
+    const list = meetingState.pendingIceCandidates.get(socketId);
+    if (!list || list.length === 0) return;
+
+    meetingState.pendingIceCandidates.delete(socketId);
+    rtcLog('Draining buffered ICE candidates', { from: socketId, count: list.length });
+
+    for (const c of list) {
+        try {
+            await peerConnection.addIceCandidate(new RTCIceCandidate(c));
+        } catch (e) {
+            rtcLog('Failed to add buffered ICE candidate', { from: socketId, err: String(e) });
+        }
+    }
 }
 
 /**
@@ -1012,8 +1164,11 @@ function createPeerConnection(socketId, participantName, shouldInitiateOffer = t
     console.log('Creating peer connection for:', socketId, participantName);
     console.log('Will initiate offer:', shouldInitiateOffer);
 
-    // Create RTCPeerConnection with configuration
-    const peerConnection = new RTCPeerConnection(rtcConfiguration);
+    // Create RTCPeerConnection with configuration (supports TURN via server config)
+    if (!meetingState.rtcConfiguration) {
+        meetingState.rtcConfiguration = DEFAULT_RTC_CONFIGURATION;
+    }
+    const peerConnection = new RTCPeerConnection(meetingState.rtcConfiguration);
 
     // ============================================
     // Peer Connection Event Handlers
@@ -1031,11 +1186,19 @@ function createPeerConnection(socketId, participantName, shouldInitiateOffer = t
                 targetSocketId: socketId,
                 candidate: event.candidate
             });
-            console.log('ICE candidate sent to:', socketId);
+            sigLog('ice-candidate:out', { targetSocketId: socketId, c: summarizeCandidate(event.candidate) });
         } else {
             // null candidate means ICE gathering is complete
-            console.log('ICE candidate gathering complete for:', socketId);
+            rtcLog('ICE gathering complete', { peer: socketId });
         }
+    };
+
+    peerConnection.onicegatheringstatechange = () => {
+        rtcLog('iceGatheringState', { peer: socketId, state: peerConnection.iceGatheringState });
+    };
+
+    peerConnection.onsignalingstatechange = () => {
+        rtcLog('signalingState', { peer: socketId, state: peerConnection.signalingState });
     };
 
     /**
@@ -1086,7 +1249,7 @@ function createPeerConnection(socketId, participantName, shouldInitiateOffer = t
      */
     peerConnection.onconnectionstatechange = () => {
         const state = peerConnection.connectionState;
-        console.log(`Connection state changed for ${socketId} (${participantName}):`, state);
+        rtcLog('connectionState', { peer: socketId, name: participantName, state });
 
         if (state === 'connected') {
             console.log(`Successfully connected to ${participantName}`);
@@ -1101,10 +1264,15 @@ function createPeerConnection(socketId, participantName, shouldInitiateOffer = t
         } else if (state === 'failed') {
             console.error(`Connection failed for ${participantName} (${socketId})`);
             showFeedback(`Connection failed with ${participantName}`, 'error');
-            // Try to restart ICE connection
+            // Try to restart ICE connection (requires renegotiation by the offerer in most cases).
             try {
                 peerConnection.restartIce();
-                console.log('Attempting to restart ICE for:', socketId);
+                rtcLog('restartIce() called', { peer: socketId });
+                // If we were the offerer for this peer, trigger an ICE-restart offer.
+                if (shouldInitiateOffer && peerConnection.signalingState === 'stable') {
+                    rtcLog('Attempting ICE-restart renegotiation (offerer)', { peer: socketId });
+                    initiateOffer(socketId, peerConnection, { iceRestart: true });
+                }
             } catch (error) {
                 console.error('Error restarting ICE:', error);
                 // If restart fails, close the connection
@@ -1142,7 +1310,7 @@ function createPeerConnection(socketId, participantName, shouldInitiateOffer = t
      */
     peerConnection.oniceconnectionstatechange = () => {
         const state = peerConnection.iceConnectionState;
-        console.log(`ICE connection state for ${socketId} (${participantName}):`, state);
+        rtcLog('iceConnectionState', { peer: socketId, name: participantName, state });
 
         if (state === 'failed') {
             console.error('ICE connection failed for:', socketId);
@@ -1173,6 +1341,30 @@ function createPeerConnection(socketId, participantName, shouldInitiateOffer = t
         // If local stream becomes available later, we'll add tracks via addLocalStreamToAllPeers()
     }
 
+    // If we're currently screen sharing, immediately swap the video sender to the screen track
+    // for THIS newly-created peer connection. This is the key to "join-in-progress during active share"
+    // without renegotiation.
+    if (meetingState.isScreenSharing && meetingState.screenStream) {
+        const screenTrack = meetingState.screenStream.getVideoTracks()[0];
+        if (screenTrack) {
+            // Run async, but don't block creating the connection.
+            setTimeout(() => {
+                try {
+                    const sender = peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
+                    if (sender) {
+                        sender.replaceTrack(screenTrack)
+                            .then(() => rtcLog('Applied screen track to new peer connection', { peer: socketId }))
+                            .catch(err => rtcLog('Failed to apply screen track to new peer connection', { peer: socketId, err: String(err) }));
+                    } else {
+                        rtcLog('New peer connection has no video sender to replace for screen share', { peer: socketId });
+                    }
+                } catch (e) {
+                    rtcLog('Error applying screen track to new peer connection', { peer: socketId, err: String(e) });
+                }
+            }, 0);
+        }
+    }
+
     // Store the peer connection
     meetingState.peerConnections.set(socketId, peerConnection);
 
@@ -1200,14 +1392,15 @@ function createPeerConnection(socketId, participantName, shouldInitiateOffer = t
  * @param {string} socketId - Socket ID of the remote participant
  * @param {RTCPeerConnection} peerConnection - The peer connection object
  */
-async function initiateOffer(socketId, peerConnection) {
+async function initiateOffer(socketId, peerConnection, options = {}) {
     try {
-        console.log('Creating offer for:', socketId);
+        rtcLog('Creating offer', { peer: socketId, options });
 
         // Create offer
         const offer = await peerConnection.createOffer({
             offerToReceiveAudio: true,
-            offerToReceiveVideo: true
+            offerToReceiveVideo: true,
+            ...(options.iceRestart ? { iceRestart: true } : {})
         });
 
         // Set local description (the offer)
@@ -1219,7 +1412,7 @@ async function initiateOffer(socketId, peerConnection) {
             offer: offer
         });
 
-        console.log('Offer sent to:', socketId);
+        sigLog('offer:out', { targetSocketId: socketId, type: offer?.type, iceRestart: !!options.iceRestart });
     } catch (error) {
         console.error('Error creating offer:', error);
         showFeedback('Error initiating connection', 'error');
@@ -1367,6 +1560,166 @@ function disconnectSignaling() {
 }
 
 // ============================================
+// Screen Sharing (getDisplayMedia + replaceTrack)
+// ============================================
+
+/**
+ * Replace the outgoing video track on ALL existing peer connections without renegotiation.
+ * This keeps the call alive and just swaps the sender track.
+ *
+ * @param {MediaStreamTrack|null} newVideoTrack - The new video track to send (screen or camera)
+ */
+async function replaceOutgoingVideoTrackForAllPeers(newVideoTrack) {
+    const tasks = [];
+
+    meetingState.peerConnections.forEach((pc, socketId) => {
+        const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+        if (!sender) {
+            // In this app, we normally already have a video sender (camera). If not, we'd need renegotiation.
+            rtcLog('No video RTCRtpSender found (cannot replaceTrack without renegotiation)', { peer: socketId });
+            return;
+        }
+
+        tasks.push(
+            sender.replaceTrack(newVideoTrack)
+                .then(() => rtcLog('Replaced outgoing video track', { peer: socketId, trackLabel: newVideoTrack?.label || null }))
+                .catch(err => rtcLog('replaceTrack failed', { peer: socketId, err: String(err) }))
+        );
+    });
+
+    await Promise.all(tasks);
+}
+
+/**
+ * Starts screen sharing:
+ * - Calls getDisplayMedia()
+ * - Swaps outgoing video track using replaceTrack()
+ * - Updates local preview to show the shared screen
+ */
+async function startScreenShare() {
+    if (meetingState.isScreenSharing) return;
+
+    // Ensure we have camera/mic first (also ensures a video sender exists to replace).
+    if (!meetingState.localStream) {
+        try {
+            await startLocalMedia();
+        } catch (e) {
+            // If user hasn't granted permissions yet, startLocalMedia will show the Enable button.
+            showFeedback('Enable camera & mic first, then try screen sharing', 'error');
+            return;
+        }
+    }
+
+    // Store the current camera track so we can restore it later.
+    meetingState.cameraVideoTrack = meetingState.localStream?.getVideoTracks?.()[0] || meetingState.cameraVideoTrack;
+
+    let screenStream;
+    try {
+        // System audio is browser/OS dependent; we request it, but it may be ignored.
+        screenStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true
+        });
+    } catch (err) {
+        // User cancelled the picker or browser blocked it.
+        rtcLog('getDisplayMedia failed/cancelled', err?.name || err, err?.message || err);
+        showFeedback('Screen share cancelled', 'info');
+        return;
+    }
+
+    const screenVideoTrack = screenStream.getVideoTracks()[0];
+    if (!screenVideoTrack) {
+        showFeedback('No screen video track available', 'error');
+        // Cleanup
+        screenStream.getTracks().forEach(t => t.stop());
+        return;
+    }
+
+    meetingState.isScreenSharing = true;
+    meetingState.screenStream = screenStream;
+
+    // If user clicks "Stop sharing" in the browser UI, the track ends.
+    screenVideoTrack.onended = () => {
+        rtcLog('Screen track ended (browser stop sharing)', { label: screenVideoTrack.label });
+        stopScreenShare();
+    };
+
+    // Swap outgoing video track for every peer.
+    await replaceOutgoingVideoTrackForAllPeers(screenVideoTrack);
+
+    // Show the shared screen locally (preview).
+    attachVideoStream(screenStream, null);
+
+    // Button state
+    if (shareScreenBtn) shareScreenBtn.style.display = 'none';
+    if (stopShareBtn) stopShareBtn.style.display = 'inline-flex';
+
+    // Notify the room that we are presenting (for "Presenter: <name>" UI)
+    if (meetingState.socket && meetingState.isConnected) {
+        meetingState.socket.emit('screen-share-start');
+        sigLog('screen-share-start:out');
+    }
+
+    showFeedback('Screen sharing started', 'success');
+}
+
+/**
+ * Stops screen sharing and restores the camera video track:
+ * - Stops screen tracks
+ * - replaceTrack() back to the camera track
+ * - Restores local preview to camera
+ */
+async function stopScreenShare() {
+    if (!meetingState.isScreenSharing) return;
+
+    const screenStream = meetingState.screenStream;
+    meetingState.isScreenSharing = false;
+    meetingState.screenStream = null;
+
+    // Stop the screen capture tracks (releases "sharing" indicator)
+    if (screenStream) {
+        screenStream.getTracks().forEach(t => t.stop());
+    }
+
+    // Ensure we have a camera track to restore.
+    if (!meetingState.localStream) {
+        try {
+            await startLocalMedia();
+        } catch (e) {
+            showFeedback('Stopped sharing. Camera is not available (permissions?)', 'error');
+            if (shareScreenBtn) shareScreenBtn.style.display = 'inline-flex';
+            if (stopShareBtn) stopShareBtn.style.display = 'none';
+            return;
+        }
+    }
+
+    const cameraTrack = meetingState.localStream.getVideoTracks()[0] || meetingState.cameraVideoTrack;
+    if (!cameraTrack) {
+        showFeedback('Stopped sharing. No camera video track to restore.', 'error');
+        if (shareScreenBtn) shareScreenBtn.style.display = 'inline-flex';
+        if (stopShareBtn) stopShareBtn.style.display = 'none';
+        return;
+    }
+
+    await replaceOutgoingVideoTrackForAllPeers(cameraTrack);
+
+    // Restore local preview to camera stream
+    attachVideoStream(meetingState.localStream, null);
+
+    // Button state
+    if (shareScreenBtn) shareScreenBtn.style.display = 'inline-flex';
+    if (stopShareBtn) stopShareBtn.style.display = 'none';
+
+    // Notify the room that we stopped presenting
+    if (meetingState.socket && meetingState.isConnected) {
+        meetingState.socket.emit('screen-share-stop');
+        sigLog('screen-share-stop:out');
+    }
+
+    showFeedback('Screen sharing stopped', 'info');
+}
+
+// ============================================
 // Event Listeners
 // ============================================
 
@@ -1375,6 +1728,35 @@ copyMeetingIdBtn.addEventListener('click', copyMeetingId);
 
 // Leave Meeting button
 leaveMeetingBtn.addEventListener('click', handleLeaveMeeting);
+
+// User gesture fallback for media permissions
+if (enableMediaBtn) {
+    enableMediaBtn.addEventListener('click', async () => {
+        enableMediaBtn.disabled = true;
+        enableMediaBtn.textContent = 'Enabling...';
+        try {
+            await startLocalMedia();
+            enableMediaBtn.style.display = 'none';
+            meetingState.waitingForUserGestureForMedia = false;
+        } catch (e) {
+            enableMediaBtn.disabled = false;
+            enableMediaBtn.textContent = 'Enable camera & mic';
+        }
+    });
+}
+
+// Screen sharing buttons
+if (shareScreenBtn) {
+    shareScreenBtn.addEventListener('click', () => {
+        startScreenShare();
+    });
+}
+
+if (stopShareBtn) {
+    stopShareBtn.addEventListener('click', () => {
+        stopScreenShare();
+    });
+}
 
 // ============================================
 // Initialization
@@ -1392,11 +1774,14 @@ async function initializeMeeting() {
     console.log('Meeting page initialized');
     console.log('Meeting ID:', meetingState.meetingId || 'Not set');
 
+    // Ensure RTC config is loaded early (TURN support via env vars on Railway)
+    await loadRtcConfiguration();
+
     // Initialize signaling server connection
     initializeSignaling();
 
     // Request camera and microphone access
-    // This happens automatically when the meeting page loads
+    // We try on load, but if the browser requires a user gesture, we fall back to the button.
     try {
         await startLocalMedia();
     } catch (error) {

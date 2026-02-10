@@ -48,6 +48,39 @@ app.get('/health', (req, res) => {
     res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
+// ICE config endpoint (STUN + optional TURN)
+// Configure on Railway via env vars:
+// - TURN_URLS: comma-separated, e.g. "turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp"
+// - TURN_USERNAME
+// - TURN_CREDENTIAL
+// - STUN_URLS (optional): comma-separated, defaults to Google STUN
+app.get('/rtc-config', (req, res) => {
+    const stunUrls = (process.env.STUN_URLS || 'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+
+    const turnUrls = (process.env.TURN_URLS || '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+
+    const iceServers = [];
+
+    if (stunUrls.length) iceServers.push({ urls: stunUrls });
+
+    if (turnUrls.length) {
+        const username = process.env.TURN_USERNAME || '';
+        const credential = process.env.TURN_CREDENTIAL || '';
+        iceServers.push({ urls: turnUrls, username, credential });
+    }
+
+    res.json({
+        iceServers,
+        iceCandidatePoolSize: 4
+    });
+});
+
 // ============================================
 // Room Management
 // ============================================
@@ -71,7 +104,10 @@ function getOrCreateRoom(meetingId) {
         rooms.set(meetingId, {
             meetingId: meetingId,
             participants: new Map(),
-            createdAt: new Date()
+            createdAt: new Date(),
+
+            // Screen sharing state (1 presenter at a time, like typical Zoom/Meet rooms)
+            screenSharerSocketId: null
         });
         console.log(`Created new room: ${meetingId}`);
     }
@@ -118,6 +154,7 @@ io.on('connection', (socket) => {
 
     // Store the meeting ID for this socket connection
     let currentMeetingId = null;
+    let currentParticipantName = null;
 
     // ============================================
     // Join Meeting Room
@@ -131,6 +168,7 @@ io.on('connection', (socket) => {
      */
     socket.on('join-meeting', (data) => {
         const { meetingId, participantName } = data;
+        console.log(`[SIG] join-meeting from ${socket.id}`, { meetingId, participantName });
 
         // Validate meeting ID
         if (!meetingId || !isValidMeetingId(meetingId)) {
@@ -154,6 +192,7 @@ io.on('connection', (socket) => {
         // Add participant to room
         room.participants.set(socket.id, participantInfo);
         currentMeetingId = meetingId;
+        currentParticipantName = participantInfo.participantName;
 
         // Join the Socket.IO room (for efficient broadcasting)
         socket.join(meetingId);
@@ -173,7 +212,15 @@ io.on('connection', (socket) => {
             meetingId: meetingId,
             participantName: participantInfo.participantName,
             otherParticipants: otherParticipants,
-            participantCount: room.participants.size
+            participantCount: room.participants.size,
+
+            // If someone is already presenting, tell the joiner immediately.
+            activeScreenSharer: room.screenSharerSocketId
+                ? {
+                    socketId: room.screenSharerSocketId,
+                    participantName: room.participants.get(room.screenSharerSocketId)?.participantName || 'Participant'
+                }
+                : null
         });
 
         // Notify other participants that someone joined
@@ -182,6 +229,51 @@ io.on('connection', (socket) => {
             participantName: participantInfo.participantName,
             participantCount: room.participants.size
         });
+    });
+
+    // ============================================
+    // Screen sharing presence (room notifications)
+    // ============================================
+
+    /**
+     * Event: 'screen-share-start'
+     * Client indicates it started sharing (after getDisplayMedia succeeds).
+     * Server broadcasts: 'screen-share-started' to the room.
+     */
+    socket.on('screen-share-start', () => {
+        if (!currentMeetingId) return;
+        const room = getRoom(currentMeetingId);
+        if (!room) return;
+
+        room.screenSharerSocketId = socket.id;
+
+        io.to(currentMeetingId).emit('screen-share-started', {
+            socketId: socket.id,
+            participantName: currentParticipantName || `User-${socket.id.substring(0, 6)}`
+        });
+
+        console.log(`[SIG] screen-share-started in ${currentMeetingId} by ${socket.id}`);
+    });
+
+    /**
+     * Event: 'screen-share-stop'
+     * Client indicates it stopped sharing (button or track ended).
+     * Server broadcasts: 'screen-share-stopped' to the room.
+     */
+    socket.on('screen-share-stop', () => {
+        if (!currentMeetingId) return;
+        const room = getRoom(currentMeetingId);
+        if (!room) return;
+
+        if (room.screenSharerSocketId === socket.id) {
+            room.screenSharerSocketId = null;
+        }
+
+        io.to(currentMeetingId).emit('screen-share-stopped', {
+            socketId: socket.id
+        });
+
+        console.log(`[SIG] screen-share-stopped in ${currentMeetingId} by ${socket.id}`);
     });
 
     // ============================================
@@ -197,6 +289,7 @@ io.on('connection', (socket) => {
      */
     socket.on('offer', (data) => {
         const { targetSocketId, offer } = data;
+        console.log(`[SIG] offer ${socket.id} -> ${targetSocketId}`, { type: offer?.type });
 
         if (!targetSocketId || !offer) {
             socket.emit('error', {
@@ -227,6 +320,7 @@ io.on('connection', (socket) => {
      */
     socket.on('answer', (data) => {
         const { targetSocketId, answer } = data;
+        console.log(`[SIG] answer ${socket.id} -> ${targetSocketId}`, { type: answer?.type });
 
         if (!targetSocketId || !answer) {
             socket.emit('error', {
@@ -259,12 +353,15 @@ io.on('connection', (socket) => {
     socket.on('ice-candidate', (data) => {
         const { targetSocketId, candidate } = data;
 
-        if (!targetSocketId || !candidate) {
+        // candidate can be null at end-of-gathering; ignore it rather than erroring.
+        if (!targetSocketId) {
             socket.emit('error', {
-                message: 'Invalid ICE candidate data. Missing targetSocketId or candidate.'
+                message: 'Invalid ICE candidate data. Missing targetSocketId.'
             });
             return;
         }
+
+        if (!candidate) return;
 
         // Forward the ICE candidate to the target participant
         io.to(targetSocketId).emit('ice-candidate', {
@@ -295,6 +392,12 @@ io.on('connection', (socket) => {
         }
 
         const participantInfo = room.participants.get(socket.id);
+
+        // If the leaver is the presenter, clear and notify.
+        if (room.screenSharerSocketId === socket.id) {
+            room.screenSharerSocketId = null;
+            socket.to(currentMeetingId).emit('screen-share-stopped', { socketId: socket.id });
+        }
         
         // Remove participant from room
         room.participants.delete(socket.id);
@@ -315,6 +418,7 @@ io.on('connection', (socket) => {
         cleanupRoom(currentMeetingId);
         
         currentMeetingId = null;
+        currentParticipantName = null;
     });
 
     // ============================================
@@ -339,6 +443,12 @@ io.on('connection', (socket) => {
         }
 
         const participantInfo = room.participants.get(socket.id);
+
+        // If the disconnecting user is the presenter, clear and notify.
+        if (room.screenSharerSocketId === socket.id) {
+            room.screenSharerSocketId = null;
+            socket.to(currentMeetingId).emit('screen-share-stopped', { socketId: socket.id });
+        }
         
         // Remove participant from room
         room.participants.delete(socket.id);

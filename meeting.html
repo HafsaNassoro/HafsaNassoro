@@ -15,6 +15,10 @@
                     <span class="status-indicator"></span>
                     <span class="status-text">In Meeting</span>
                 </div>
+                <!-- Presenter indicator (shown when someone is screen sharing) -->
+                <div id="presenterLabel" class="meeting-presenter" style="display:none;">
+                    Presenter: <span id="presenterName">—</span>
+                </div>
                 <div class="meeting-id-display">
                     <span class="meeting-id-label">Meeting ID:</span>
                     <span id="meetingIdDisplay" class="meeting-id-value">------</span>
@@ -62,7 +66,18 @@
 
                 <!-- Main Controls (Center) -->
                 <div class="controls-center">
-                    <!-- Placeholder for future controls like mute, camera, screen share -->
+                    <!-- Media permission UX: browsers (notably iOS Safari) may require a user gesture -->
+                    <button id="enableMediaBtn" class="btn" type="button" style="display:none;">
+                        Enable camera &amp; mic
+                    </button>
+
+                    <!-- Screen sharing controls (minimal UI; no redesign) -->
+                    <button id="shareScreenBtn" class="btn" type="button">
+                        Share Screen
+                    </button>
+                    <button id="stopShareBtn" class="btn" type="button" style="display:none;">
+                        Stop Sharing
+                    </button>
                 </div>
 
                 <!-- Leave Meeting Button (Right side) -->
